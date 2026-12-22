@@ -1,0 +1,31 @@
+name: Test build
+
+on:
+  push:
+    branches: [test-build]
+
+jobs:
+  build:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.1
+          run_install: false
+      - run: pnpm bootstrap
+      - run: pnpm --filter playwriter build
+      - run: pnpm --filter mcp-extension build
+        env:
+          PLAYWRITER_OPEN_WELCOME_PAGE: '0'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playwriter-extension-unpacked
+          path: extension/dist
+      - run: pnpm --filter playwriter typecheck
+      - run: pnpm --filter playwriter exec vitest run src/remote-control.unit.test.ts
