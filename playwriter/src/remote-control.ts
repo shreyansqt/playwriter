@@ -104,6 +104,34 @@ export function generateTunnelId(): string {
     .join('')
 }
 
+/** chrome.storage.local key for the Remote control settings of the extension. */
+export const REMOTE_CONTROL_SETTINGS_KEY = 'playwriterRemoteControlSettings'
+
+export type RemoteControlSettings = {
+  /** Reuse one tunnel id, and keep sharing when the shared tab closes. */
+  persistentId: boolean
+  /** Start sharing when the browser starts. Needs persistentId. */
+  startOnBrowserStart: boolean
+  /** The reused id. It is a secret: it gives full access to the browser. */
+  tunnelId?: string
+}
+
+/** Read stored settings. Anything missing or invalid means off. */
+export function parseRemoteControlSettings(value: unknown): RemoteControlSettings {
+  if (!value || typeof value !== 'object') {
+    return { persistentId: false, startOnBrowserStart: false }
+  }
+  const persistentId = Reflect.get(value, 'persistentId') === true
+  const tunnelId: unknown = Reflect.get(value, 'tunnelId')
+  return {
+    persistentId,
+    // A new id on every start would be useless, nobody would know it
+    startOnBrowserStart: persistentId && Reflect.get(value, 'startOnBrowserStart') === true,
+    // Only accept generated ids, so a short guessable id can never be shared
+    tunnelId: typeof tunnelId === 'string' && /^[0-9a-f]{32}$/.test(tunnelId) ? tunnelId : undefined,
+  }
+}
+
 /** The link the user shares. Anyone holding it can drive the shared browser. */
 export function buildRemoteControlUrl({
   tunnelId,

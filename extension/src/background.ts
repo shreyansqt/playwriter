@@ -53,6 +53,9 @@ import {
   buildRemoteHelloMessage,
   buildRemoteControlPrompt,
   generateTunnelId,
+  parseRemoteControlSettings,
+  REMOTE_CONTROL_SETTINGS_KEY,
+  type RemoteControlSettings,
   getRemoteCdpCommandRejection,
   getRemoteExtensionMethodRejection,
   namespaceRemoteTabGroupKey,
@@ -309,19 +312,30 @@ let autoAttachParams: Protocol.Target.SetAutoAttachRequest | null = null
 // - Stop sharing (toolbar or menus), closing or disconnecting the anchor tab, or
 //   cancelling Chrome's debugger infobar closes the tunnel and every tunneled
 //   connection immediately.
+// - Opt-in "keep the same id" (options page): the id is stored in
+//   chrome.storage.local, and closing or disconnecting the anchor tab moves the
+//   anchor instead of stopping. The new anchor is a tab the remote opened, else a
+//   new background blank tab. The user's other tabs are never taken over. Relays
+//   need one announced tab to connect, so a persistent tunnel keeps an anchor.
+// - Opt-in "start on browser startup": shares once per browser session. After
+//   Stop sharing it stays off until the next browser start.
 // - On stop, tabs attached because of the remote (created by it, or opened as
 //   target=_blank children while sharing) are detached and left open.
 //
 // Runtime objects (WebSockets) live here; only the evidence needed to rebuild the
 // tunnel after a service-worker restart is persisted in chrome.storage.session
 // as {anchorTabId, tunnelId, remoteTabIds}. The link survives SW restarts but dies
-// with the browser session (storage.session is cleared on browser exit).
+// with the browser session (storage.session is cleared on browser exit), unless
+// "keep the same id" is on.
 // ============================================================================
 
 type RemoteTunnelRuntime = {
   tunnel: RemoteTunnel
   tunnelId: string
-  anchorTabId: number
+  /** Undefined only while a persistent tunnel has no window to hold an anchor. */
+  anchorTabId: number | undefined
+  persistentId: boolean
+  anchorPending: boolean
   /** Tabs attached because of the remote. Detached (left open) on stop. */
   remoteTabIds: Set<number>
   status: string
@@ -708,7 +722,7 @@ declare global {
   var startRemoteControlForActiveTab: () => Promise<{ url: string }>
   var stopRemoteControl: () => boolean
   var getRemoteControlState: () => {
-    anchorTabId: number
+    anchorTabId: number | undefined
     url: string
     status: string
     remoteTabIds: number[]
@@ -2464,7 +2478,97 @@ async function disconnectEverything(): Promise<void> {
 
 const REMOTE_TUNNEL_STORAGE_KEY = 'playwriterRemoteTunnel'
 
-type PersistedRemoteTunnel = { anchorTabId: number; tunnelId: string; remoteTabIds: number[] }
+/** Marks the blank anchor tab, so a session-restored one is reused, not duplicated. */
+const REMOTE_ANCHOR_URL = 'about:blank#playwriter-remote-control'
+
+async function loadRemoteControlSettings(): Promise<RemoteControlSettings> {
+  const stored = await chrome.storage.local.get(REMOTE_CONTROL_SETTINGS_KEY)
+  const settings = parseRemoteControlSettings(stored[REMOTE_CONTROL_SETTINGS_KEY])
+  if (!settings.persistentId || settings.tunnelId) {
+    return settings
+  }
+  const next = { ...settings, tunnelId: generateTunnelId() }
+  await chrome.storage.local.set({ [REMOTE_CONTROL_SETTINGS_KEY]: next })
+  return next
+}
+
+async function findOrCreateAnchorTab(): Promise<number> {
+  // debugger targets expose URLs without the `tabs` permission
+  const targets = await chrome.debugger.getTargets()
+  const existing = targets.find((target) => target.url === REMOTE_ANCHOR_URL && target.tabId !== undefined)
+  if (existing?.tabId !== undefined) {
+    return existing.tabId
+  }
+  const tab = await chrome.tabs.create({ url: REMOTE_ANCHOR_URL, active: false })
+  if (tab.id === undefined) {
+    throw new Error('Could not create a tab for Remote control')
+  }
+  return tab.id
+}
+
+// Give a persistent tunnel a new anchor: a tab the remote opened, else a blank tab.
+async function ensureRemoteAnchor(): Promise<void> {
+  const runtime = remoteTunnel
+  if (!runtime || !runtime.persistentId || runtime.anchorPending || runtime.anchorTabId !== undefined) {
+    return
+  }
+  runtime.anchorPending = true
+  try {
+    // Let a batch disconnect finish before picking a tab
+    await tabGroupQueue
+    const remoteTabId = Array.from(runtime.remoteTabIds).find((tabId) => {
+      return store.getState().tabs.get(tabId)?.state === 'connected'
+    })
+    const tabId = remoteTabId ?? (await findOrCreateAnchorTab())
+    if (remoteTunnel !== runtime) {
+      return
+    }
+    runtime.anchorTabId = tabId
+    const isConnected = store.getState().tabs.get(tabId)?.state === 'connected'
+    if (!isConnected) {
+      setTabConnecting(tabId)
+    }
+    await attachForRemote({
+      runtime,
+      tabId,
+      attach: async () => {
+        if (!isConnected) {
+          await attachTab(tabId)
+        }
+      },
+    })
+    persistRemoteTunnel()
+  } catch (error) {
+    // No window yet, or the tab closed while attaching. windows.onCreated retries.
+    logger.debug('Could not move the Remote control anchor:', error)
+    if (runtime.anchorTabId !== undefined) {
+      runtime.remoteTabIds.delete(runtime.anchorTabId)
+      detachTab(runtime.anchorTabId, true)
+      runtime.anchorTabId = undefined
+    }
+  } finally {
+    runtime.anchorPending = false
+  }
+}
+
+// Apply options page changes to a live tunnel
+async function onRemoteControlSettingsChanged(change: chrome.storage.StorageChange): Promise<void> {
+  const runtime = remoteTunnel
+  if (!runtime) {
+    return
+  }
+  const previous = parseRemoteControlSettings(change.oldValue)
+  const next = parseRemoteControlSettings(change.newValue)
+  runtime.persistentId = next.persistentId
+  // A new id must revoke the old one now
+  if (previous.tunnelId && next.tunnelId && next.tunnelId !== runtime.tunnelId) {
+    const anchorTabId = runtime.anchorTabId
+    stopRemoteControl()
+    await startRemoteControl(anchorTabId)
+  }
+}
+
+type PersistedRemoteTunnel = { anchorTabId?: number; tunnelId: string; remoteTabIds: number[] }
 
 function persistRemoteTunnel(): void {
   const entry: PersistedRemoteTunnel | null = remoteTunnel
@@ -2518,7 +2622,14 @@ function forgetRemoteTab(tabId: number): void {
     return
   }
   if (remoteTunnel.anchorTabId === tabId) {
-    stopRemoteControl()
+    if (!remoteTunnel.persistentId) {
+      stopRemoteControl()
+      return
+    }
+    remoteTunnel.anchorTabId = undefined
+    remoteTunnel.remoteTabIds.delete(tabId)
+    persistRemoteTunnel()
+    void ensureRemoteAnchor()
     return
   }
   if (remoteTunnel.remoteTabIds.delete(tabId)) {
@@ -2631,15 +2742,17 @@ async function sendRemoteHelloAndTargets(conn: { send(message: any): void }): Pr
 }
 
 async function startRemoteControl(
-  anchorTabId: number,
+  anchorTabId: number | undefined,
   options: { tunnelId?: string; remoteTabIds?: number[] } = {},
 ): Promise<{ url: string; started: boolean; id: string }> {
+  // Read first: a second call must not pass the check below while this one waits
+  const settings = await loadRemoteControlSettings()
   if (remoteTunnel) {
     setRemoteStateInAllTabs(true)
     return { url: remoteTunnel.tunnel.url, started: false, id: remoteTunnel.tunnelId }
   }
 
-  const tunnelId = options.tunnelId || generateTunnelId()
+  const tunnelId = options.tunnelId || (settings.persistentId && settings.tunnelId) || generateTunnelId()
   const tunnel = new RemoteTunnel({
     tunnelId,
     baseDomain: REMOTE_TUNNEL_BASE_DOMAIN,
@@ -2681,12 +2794,20 @@ async function startRemoteControl(
     },
   })
 
-  const runtime: RemoteTunnelRuntime = { tunnel, tunnelId, anchorTabId, remoteTabIds: new Set(), status: 'connecting' }
+  const runtime: RemoteTunnelRuntime = {
+    tunnel,
+    tunnelId,
+    anchorTabId,
+    persistentId: settings.persistentId,
+    anchorPending: false,
+    remoteTabIds: new Set(),
+    status: 'connecting',
+  }
   // Set before attaching so the maintain loop and relay-close handling keep
   // these tabs 'connected' without a local relay: the tunnel is the consumer.
   remoteTunnel = runtime
   // The tunnel is the consumer, so the anchor attaches even without a local relay.
-  if (store.getState().tabs.get(anchorTabId)?.state !== 'connected') {
+  if (anchorTabId !== undefined && store.getState().tabs.get(anchorTabId)?.state !== 'connected') {
     try {
       setTabConnecting(anchorTabId)
       await attachTab(anchorTabId)
@@ -2703,6 +2824,8 @@ async function startRemoteControl(
   }
   for (const tabId of options.remoteTabIds || []) {
     if (tabId === anchorTabId) {
+      // Already attached above. Keep it tracked, so Stop sharing detaches it.
+      runtime.remoteTabIds.add(tabId)
       continue
     }
     const alreadyConnected = store.getState().tabs.get(tabId)?.state === 'connected'
@@ -2734,6 +2857,7 @@ async function startRemoteControl(
   updateSharingMenus()
   setRemoteStateInAllTabs(true)
   logger.log('Remote control started, anchor tab', anchorTabId)
+  void ensureRemoteAnchor()
   return { url: tunnel.url, started: true, id: tunnelId }
 }
 
@@ -2771,6 +2895,12 @@ async function restoreRemoteTunnelAfterRestart(): Promise<void> {
   try {
     const stored = await chrome.storage.session.get(REMOTE_TUNNEL_STORAGE_KEY)
     const entry = stored[REMOTE_TUNNEL_STORAGE_KEY] as PersistedRemoteTunnel | null | undefined
+    const settings = await loadRemoteControlSettings()
+    // undefined: nothing shared yet in this browser session. null: the user stopped.
+    if (entry === undefined && settings.startOnBrowserStart) {
+      await startRemoteControl(undefined)
+      return
+    }
     if (!entry) {
       return
     }
@@ -2780,7 +2910,8 @@ async function restoreRemoteTunnelAfterRestart(): Promise<void> {
         () => false,
       )
     }
-    if (!(await tabExists(entry.anchorTabId))) {
+    const hasAnchor = entry.anchorTabId !== undefined && (await tabExists(entry.anchorTabId))
+    if (!hasAnchor && !settings.persistentId) {
       persistRemoteTunnel()
       return
     }
@@ -2789,7 +2920,7 @@ async function restoreRemoteTunnelAfterRestart(): Promise<void> {
         return (await tabExists(tabId)) ? tabId : undefined
       }),
     )
-    await startRemoteControl(entry.anchorTabId, {
+    await startRemoteControl(hasAnchor ? entry.anchorTabId : undefined, {
       tunnelId: entry.tunnelId,
       remoteTabIds: existing.filter(isTruthy),
     })
@@ -2806,7 +2937,7 @@ async function startRemoteControlForActiveTab(): Promise<{ url: string }> {
   return await startRemoteControl(tab.id)
 }
 
-function getRemoteControlState(): { anchorTabId: number; url: string; status: string; remoteTabIds: number[] } | null {
+function getRemoteControlState(): { anchorTabId: number | undefined; url: string; status: string; remoteTabIds: number[] } | null {
   if (remoteTunnel === null) {
     return null
   }
@@ -3578,6 +3709,19 @@ setInterval(checkMemory, 5000)
 checkMemory()
 
 chrome.tabs.onRemoved.addListener(onTabRemoved)
+// Wakes the service worker at browser start, so "start on browser startup" runs
+chrome.runtime.onStartup.addListener(() => {})
+chrome.windows.onCreated.addListener(() => {
+  void ensureRemoteAnchor()
+})
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  const change = changes[REMOTE_CONTROL_SETTINGS_KEY]
+  if (areaName === 'local' && change) {
+    void onRemoteControlSettingsChanged(change).catch((error: Error) => {
+      logger.error('Failed to apply Remote control settings:', error)
+    })
+  }
+})
 chrome.tabs.onActivated.addListener(onTabActivated)
 chrome.action.onClicked.addListener(onActionClicked)
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {

@@ -13,6 +13,7 @@ import {
   getRemoteCdpCommandRejection,
   getRemoteDialRetryMs,
   getRemoteExtensionMethodRejection,
+  parseRemoteControlSettings,
   parseRemoteControlUrl,
   REMOTE_EXTENSION_NOT_CONNECTED_ERROR,
   shouldDropRemoteTunnelFrame,
@@ -36,6 +37,23 @@ describe('remote-control', () => {
     // Must match the id charset and length the Playwriter worker accepts.
     expect(id).toMatch(/^[a-z0-9-]{1,63}$/)
     expect(id).toMatch(/^[0-9a-f]{32}$/)
+  })
+
+  test('persistent id settings are off unless stored, and startup sharing needs a persistent id', () => {
+    const tunnelId = generateTunnelId()
+    expect(parseRemoteControlSettings(undefined)).toEqual({ persistentId: false, startOnBrowserStart: false })
+    expect(parseRemoteControlSettings({ persistentId: false, startOnBrowserStart: true, tunnelId })).toEqual({
+      persistentId: false,
+      startOnBrowserStart: false,
+      tunnelId,
+    })
+    expect(parseRemoteControlSettings({ persistentId: true, startOnBrowserStart: true, tunnelId })).toEqual({
+      persistentId: true,
+      startOnBrowserStart: true,
+      tunnelId,
+    })
+    // a short, guessable id is dropped
+    expect(parseRemoteControlSettings({ persistentId: true, tunnelId: 'abc' }).tunnelId).toBeUndefined()
   })
 
   test('the shared link points at the viewer page and hides the id in the hash', () => {

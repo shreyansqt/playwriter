@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Playwriter settings</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 14px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+      label { display: block; margin: 1rem 0 0.25rem; font-weight: 600; }
+      p { margin: 0 0 0.5rem 1.6rem; opacity: 0.75; }
+      button { margin-top: 1rem; }
+    </style>
+  </head>
+  <body>
+    <h1>Remote control</h1>
+    <label><input type="checkbox" id="persistent-id" /> Keep the same remote id</label>
+    <p>
+      Anyone who has this id can control your browser while you share it. Sharing continues when the
+      shared tab closes: Playwriter moves it to a blank tab.
+    </p>
+    <label><input type="checkbox" id="start-on-startup" /> Start sharing when the browser starts</label>
+    <p>Needs "Keep the same remote id". "Stop sharing" lasts until the next browser start.</p>
+    <button type="button" id="new-id">Generate a new id (revokes the old one)</button>
+    <div id="status" role="status"></div>
+    <script src="./options.ts" type="module"></script>
+  </body>
+</html>
