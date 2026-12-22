@@ -18,6 +18,8 @@ jobs:
         with:
           version: 10.18.1
           run_install: false
+      # the patchright build commits inside its checkout
+      - run: git config --global user.name ci && git config --global user.email ci@example.com
       - run: pnpm bootstrap
       - run: pnpm --filter playwriter build
       - run: pnpm --filter mcp-extension build
