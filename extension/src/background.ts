@@ -313,10 +313,11 @@ let autoAttachParams: Protocol.Target.SetAutoAttachRequest | null = null
 //   cancelling Chrome's debugger infobar closes the tunnel and every tunneled
 //   connection immediately.
 // - Opt-in "keep the same id" (options page): the id is stored in
-//   chrome.storage.local, and closing or disconnecting the anchor tab moves the
-//   anchor instead of stopping. The new anchor is a tab the remote opened, else a
-//   new background blank tab. The user's other tabs are never taken over. Relays
-//   need one announced tab to connect, so a persistent tunnel keeps an anchor.
+//   chrome.storage.local, and closing or disconnecting the anchor tab does not
+//   stop sharing. Relays need one announced tab to accept a connection, so while
+//   a relay is connected and no tab is shared, the extension opens a background
+//   blank tab. It closes that tab after the last relay disconnected. Without a
+//   relay there is no tab. The user's other tabs are never taken over.
 // - Opt-in "start on browser startup": shares once per browser session. After
 //   Stop sharing it stays off until the next browser start.
 // - On stop, tabs attached because of the remote (created by it, or opened as
@@ -332,10 +333,13 @@ let autoAttachParams: Protocol.Target.SetAutoAttachRequest | null = null
 type RemoteTunnelRuntime = {
   tunnel: RemoteTunnel
   tunnelId: string
-  /** Undefined only while a persistent tunnel has no window to hold an anchor. */
+  /** Undefined while a persistent tunnel shares no tab of its own. */
   anchorTabId: number | undefined
   persistentId: boolean
   anchorPending: boolean
+  /** Blank tab the extension opened for a connected relay. Closed when no relay is left. */
+  blankTabId: number | undefined
+  blankTabCloseTimer: ReturnType<typeof setTimeout> | undefined
   /** Tabs attached because of the remote. Detached (left open) on stop. */
   remoteTabIds: Set<number>
   status: string
@@ -2506,49 +2510,64 @@ async function findOrCreateAnchorTab(): Promise<number> {
   return tab.id
 }
 
-// Give a persistent tunnel a new anchor: a tab the remote opened, else a blank tab.
+/** A dropped tunnel closes every relay connection, so wait for the redial before closing the blank tab. */
+const BLANK_TAB_CLOSE_DELAY_MS = 30_000
+
+function hasSharedTab(): boolean {
+  return Array.from(store.getState().tabs.values()).some((tab) => {
+    return tab.state === 'connected' || tab.state === 'connecting'
+  })
+}
+
+// A relay is connected to a persistent tunnel but has no tab: open a blank one.
 async function ensureRemoteAnchor(): Promise<void> {
   const runtime = remoteTunnel
-  if (!runtime || !runtime.persistentId || runtime.anchorPending || runtime.anchorTabId !== undefined) {
+  if (!runtime || !runtime.persistentId || runtime.anchorPending) {
     return
   }
   runtime.anchorPending = true
+  let tabId: number | undefined
   try {
-    // Let a batch disconnect finish before picking a tab
+    // Let a tab close or a batch disconnect finish first
     await tabGroupQueue
-    const remoteTabId = Array.from(runtime.remoteTabIds).find((tabId) => {
-      return store.getState().tabs.get(tabId)?.state === 'connected'
-    })
-    const tabId = remoteTabId ?? (await findOrCreateAnchorTab())
-    if (remoteTunnel !== runtime) {
+    if (remoteTunnel !== runtime || remoteRelayConnections.size === 0 || hasSharedTab()) {
       return
     }
-    runtime.anchorTabId = tabId
-    const isConnected = store.getState().tabs.get(tabId)?.state === 'connected'
-    if (!isConnected) {
-      setTabConnecting(tabId)
+    tabId = await findOrCreateAnchorTab()
+    if (remoteTunnel !== runtime) {
+      void chrome.tabs.remove(tabId).catch(() => {})
+      return
     }
-    await attachForRemote({
-      runtime,
-      tabId,
-      attach: async () => {
-        if (!isConnected) {
-          await attachTab(tabId)
-        }
-      },
-    })
+    const blankTabId = tabId
+    runtime.anchorTabId = blankTabId
+    runtime.blankTabId = blankTabId
+    setTabConnecting(blankTabId)
+    await attachForRemote({ runtime, tabId: blankTabId, attach: () => attachTab(blankTabId) })
     persistRemoteTunnel()
   } catch (error) {
     // No window yet, or the tab closed while attaching. windows.onCreated retries.
-    logger.debug('Could not move the Remote control anchor:', error)
-    if (runtime.anchorTabId !== undefined) {
-      runtime.remoteTabIds.delete(runtime.anchorTabId)
-      detachTab(runtime.anchorTabId, true)
+    logger.debug('Could not open the Remote control tab:', error)
+    if (tabId !== undefined) {
       runtime.anchorTabId = undefined
+      runtime.blankTabId = undefined
+      runtime.remoteTabIds.delete(tabId)
+      detachTab(tabId, true)
+      void chrome.tabs.remove(tabId).catch(() => {})
     }
   } finally {
     runtime.anchorPending = false
   }
+}
+
+function scheduleBlankTabClose(runtime: RemoteTunnelRuntime): void {
+  clearTimeout(runtime.blankTabCloseTimer)
+  runtime.blankTabCloseTimer = setTimeout(() => {
+    if (remoteTunnel !== runtime || remoteRelayConnections.size > 0 || runtime.blankTabId === undefined) {
+      return
+    }
+    // onTabRemoved clears the ids
+    void chrome.tabs.remove(runtime.blankTabId).catch(() => {})
+  }, BLANK_TAB_CLOSE_DELAY_MS)
 }
 
 // Apply options page changes to a live tunnel
@@ -2568,12 +2587,18 @@ async function onRemoteControlSettingsChanged(change: chrome.storage.StorageChan
   }
 }
 
-type PersistedRemoteTunnel = { anchorTabId?: number; tunnelId: string; remoteTabIds: number[] }
+type PersistedRemoteTunnel = {
+  anchorTabId?: number
+  blankTabId?: number
+  tunnelId: string
+  remoteTabIds: number[]
+}
 
 function persistRemoteTunnel(): void {
   const entry: PersistedRemoteTunnel | null = remoteTunnel
     ? {
         anchorTabId: remoteTunnel.anchorTabId,
+        blankTabId: remoteTunnel.blankTabId,
         tunnelId: remoteTunnel.tunnelId,
         remoteTabIds: Array.from(remoteTunnel.remoteTabIds),
       }
@@ -2627,14 +2652,14 @@ function forgetRemoteTab(tabId: number): void {
       return
     }
     remoteTunnel.anchorTabId = undefined
-    remoteTunnel.remoteTabIds.delete(tabId)
-    persistRemoteTunnel()
-    void ensureRemoteAnchor()
-    return
   }
-  if (remoteTunnel.remoteTabIds.delete(tabId)) {
-    persistRemoteTunnel()
+  if (remoteTunnel.blankTabId === tabId) {
+    remoteTunnel.blankTabId = undefined
   }
+  remoteTunnel.remoteTabIds.delete(tabId)
+  persistRemoteTunnel()
+  // A connected relay must keep one tab, so later sessions can still connect
+  void ensureRemoteAnchor()
 }
 
 // Tell a freshly connected relay about every attached tab: relays only learn
@@ -2743,7 +2768,7 @@ async function sendRemoteHelloAndTargets(conn: { send(message: any): void }): Pr
 
 async function startRemoteControl(
   anchorTabId: number | undefined,
-  options: { tunnelId?: string; remoteTabIds?: number[] } = {},
+  options: { tunnelId?: string; remoteTabIds?: number[]; blankTabId?: number } = {},
 ): Promise<{ url: string; started: boolean; id: string }> {
   // Read first: a second call must not pass the check below while this one waits
   const settings = await loadRemoteControlSettings()
@@ -2776,7 +2801,9 @@ async function startRemoteControl(
         },
       }
       remoteRelayConnections.set(connKey, conn)
-      void sendRemoteHelloAndTargets(conn)
+      clearTimeout(runtime.blankTabCloseTimer)
+      // Hello first: a tab opened afterwards is announced to every relay by attachTab
+      void sendRemoteHelloAndTargets(conn).then(ensureRemoteAnchor)
       return {
         onMessage: (data) => {
           let parsed: any
@@ -2789,6 +2816,9 @@ async function startRemoteControl(
         },
         onClose: () => {
           remoteRelayConnections.delete(connKey)
+          if (remoteRelayConnections.size === 0) {
+            scheduleBlankTabClose(runtime)
+          }
         },
       }
     },
@@ -2800,6 +2830,8 @@ async function startRemoteControl(
     anchorTabId,
     persistentId: settings.persistentId,
     anchorPending: false,
+    blankTabId: undefined,
+    blankTabCloseTimer: undefined,
     remoteTabIds: new Set(),
     status: 'connecting',
   }
@@ -2852,12 +2884,17 @@ async function startRemoteControl(
     }
   }
 
+  if (options.blankTabId !== undefined && runtime.remoteTabIds.has(options.blankTabId)) {
+    runtime.blankTabId = options.blankTabId
+    // Closed again if no relay comes back after the service worker restart
+    scheduleBlankTabClose(runtime)
+  }
   tunnel.start()
   persistRemoteTunnel()
   updateSharingMenus()
   setRemoteStateInAllTabs(true)
+  updateDefaultIcon()
   logger.log('Remote control started, anchor tab', anchorTabId)
-  void ensureRemoteAnchor()
   return { url: tunnel.url, started: true, id: tunnelId }
 }
 
@@ -2872,8 +2909,10 @@ function stopRemoteControl(): boolean {
   setRemoteStateInAllTabs(false)
   remoteTunnel = null
   updateSharingMenus()
+  clearTimeout(runtime.blankTabCloseTimer)
   runtime.tunnel.close()
   persistRemoteTunnel()
+  updateDefaultIcon()
   for (const tabId of runtime.remoteTabIds) {
     detachTab(tabId, true)
   }
@@ -2921,6 +2960,7 @@ async function restoreRemoteTunnelAfterRestart(): Promise<void> {
       }),
     )
     await startRemoteControl(hasAnchor ? entry.anchorTabId : undefined, {
+      blankTabId: entry.blankTabId,
       tunnelId: entry.tunnelId,
       remoteTabIds: existing.filter(isTruthy),
     })
@@ -3122,7 +3162,8 @@ function updateDefaultIcon(): void {
   setActionIcon({
     iconConfig: icons.idle,
     title: icons.idle.title,
-    badgeText: connectedCount > 0 ? String(connectedCount) : '',
+    // Sharing may have no tab and no debugger bar, so the icon must show it
+    badgeText: remoteTunnel ? 'ON' : connectedCount > 0 ? String(connectedCount) : '',
   })
 }
 
