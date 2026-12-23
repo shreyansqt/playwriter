@@ -16,13 +16,21 @@ async function load(): Promise<RemoteControlSettings> {
 }
 
 function render(settings: RemoteControlSettings): void {
+  persistentInput.disabled = false
   persistentInput.checked = settings.persistentId
   startupInput.checked = settings.startOnBrowserStart
   startupInput.disabled = !settings.persistentId
   newIdButton.disabled = !settings.persistentId
 }
 
-async function save(changes: Partial<RemoteControlSettings>, message: string): Promise<void> {
+// One save at a time: each one reads, merges and writes, so two in parallel lose a change
+let saveQueue: Promise<void> = Promise.resolve()
+
+function save(changes: Partial<RemoteControlSettings>, message: string): void {
+  saveQueue = saveQueue.then(() => write(changes, message))
+}
+
+async function write(changes: Partial<RemoteControlSettings>, message: string): Promise<void> {
   try {
     const next = { ...(await load()), ...changes }
     next.tunnelId ||= generateTunnelId()
@@ -36,13 +44,21 @@ async function save(changes: Partial<RemoteControlSettings>, message: string): P
 }
 
 persistentInput.addEventListener('change', () => {
-  void save({ persistentId: persistentInput.checked }, 'Saved')
+  save({ persistentId: persistentInput.checked }, 'Saved')
 })
 startupInput.addEventListener('change', () => {
-  void save({ startOnBrowserStart: startupInput.checked }, 'Saved')
+  save({ startOnBrowserStart: startupInput.checked }, 'Saved')
 })
 newIdButton.addEventListener('click', () => {
-  void save({ tunnelId: generateTunnelId() }, 'New id saved. Copy it from the Playwriter right-click menu.')
+  save({ tunnelId: generateTunnelId() }, 'New id saved. Copy it from the Playwriter right-click menu.')
+})
+
+// Keep an open options page in step with storage
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  const change = changes[REMOTE_CONTROL_SETTINGS_KEY]
+  if (areaName === 'local' && change) {
+    render(parseRemoteControlSettings(change.newValue))
+  }
 })
 
 void load().then(render)
