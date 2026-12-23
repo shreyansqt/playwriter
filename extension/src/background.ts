@@ -2581,7 +2581,8 @@ async function onRemoteControlSettingsChanged(change: chrome.storage.StorageChan
   runtime.persistentId = next.persistentId
   // A new id must revoke the old one now
   if (previous.tunnelId && next.tunnelId && next.tunnelId !== runtime.tunnelId) {
-    const anchorTabId = runtime.anchorTabId
+    // Stopping closes the blank tab, so it cannot anchor the new tunnel
+    const anchorTabId = runtime.anchorTabId === runtime.blankTabId ? undefined : runtime.anchorTabId
     stopRemoteControl()
     await startRemoteControl(anchorTabId)
   }
@@ -2915,6 +2916,10 @@ function stopRemoteControl(): boolean {
   updateDefaultIcon()
   for (const tabId of runtime.remoteTabIds) {
     detachTab(tabId, true)
+  }
+  // The extension opened this tab for the relay, so it also closes it
+  if (runtime.blankTabId !== undefined) {
+    void chrome.tabs.remove(runtime.blankTabId).catch(() => {})
   }
   // Tabs kept 'connected' only for the tunnel go back to waiting for the local relay.
   if (connectionManager.ws?.readyState !== WebSocket.OPEN) {
